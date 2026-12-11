@@ -8,6 +8,10 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
 #include <butil/atomicops.h>
 #include <butil/file_util.h>
 #include <butil/files/file_path.h>
@@ -21,6 +25,8 @@
 
 namespace braft {
 DECLARE_bool(raft_trace_append_entry_latency);
+DECLARE_bool(raft_preallocate_segments);
+DECLARE_int32(raft_max_segment_size);
 }
 
 class LogStorageTest : public testing::Test {
@@ -1280,4 +1286,298 @@ TEST_F(LogStorageTest, append_close_load_append_with_io_metric) {
 
     delete storage;
     delete configuration_manager;
+}
+
+/**
+ * @brief Tests of --raft_preallocate_segments: what a crash can leave in a
+ * preallocated segment, and what loading it makes of that.
+ *
+ * A crash is simulated by deleting the storage, which closes no segment, and
+ * zeroing the part of the open segment that had not reached the disk.
+ */
+class PreallocatedLogTest : public testing::Test {
+protected:
+    /** Size of the segments in these tests, in bytes. */
+    static constexpr int kSegmentBytes = 256 * 1024;
+
+    void SetUp() {
+        GFLAGS_NS::SetCommandLineOption("minloglevel", "3");
+        braft::FLAGS_raft_sync = true;
+        braft::FLAGS_raft_preallocate_segments = true;
+        braft::FLAGS_raft_max_segment_size = kSegmentBytes;
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+    }
+
+    void TearDown() {
+        crash();
+        ::system("rm -rf data");
+    }
+
+    /**
+     * @brief Loads the log directory.
+     * @return SegmentLogStorage::init()'s result.
+     */
+    int open() {
+        _configuration_manager.reset(new braft::ConfigurationManager);
+        _storage.reset(new braft::SegmentLogStorage("./data"));
+        return _storage->init(_configuration_manager.get());
+    }
+
+    /** @brief Drops the storage without closing its open segment. */
+    void crash() {
+        _storage.reset();
+        _configuration_manager.reset();
+    }
+
+    /** @brief Waits until the background thread has a spare segment ready. */
+    void wait_for_spare() {
+        for (int i = 0; i < 1000; ++i) {
+            if (::access("./data/prealloc_segment.ready.tmp", F_OK) == 0) {
+                return;
+            }
+            usleep(10000);
+        }
+        FAIL() << "no spare segment after 10 s";
+    }
+
+    /**
+     * @brief Appends one batch of entries of term 1.
+     * @param count The number of entries.
+     * @param body_bytes The size of each body, filled with non-zero bytes.
+     */
+    void append(int count, size_t body_bytes) {
+        std::vector<braft::LogEntry*> entries;
+        const int64_t first = _storage->last_log_index() + 1;
+        for (int i = 0; i < count; ++i) {
+            braft::LogEntry* entry = new braft::LogEntry();
+            entry->type = braft::ENTRY_TYPE_DATA;
+            entry->id = braft::LogId(first + i, 1);
+            entry->data.append(std::string(body_bytes, 'a' + (first + i) % 26));
+            entries.push_back(entry);
+        }
+        ASSERT_EQ(count, _storage->append_entries(entries, NULL));
+        for (size_t i = 0; i < entries.size(); ++i) {
+            entries[i]->Release();
+        }
+    }
+
+    /**
+     * @brief Checks that the log ends at an entry, and reads every entry.
+     * @param last_index The last entry's index.
+     * @param body_bytes The size of each body.
+     */
+    void check_entries(int64_t last_index, size_t body_bytes) {
+        ASSERT_EQ(last_index, _storage->last_log_index());
+        for (int64_t i = 1; i <= last_index; ++i) {
+            braft::LogEntry* entry = _storage->get_entry(i);
+            ASSERT_TRUE(entry != NULL) << "index " << i;
+            ASSERT_EQ(std::string(body_bytes, 'a' + i % 26),
+                      entry->data.to_string());
+            entry->Release();
+        }
+    }
+
+    /**
+     * @brief Overwrites a part of the first open segment's file.
+     * @param offset Where to start.
+     * @param bytes The new bytes.
+     */
+    void overwrite(off_t offset, const std::string& bytes) {
+        const int fd = ::open("./data/log_inprogress_00000000000000000001",
+                              O_WRONLY);
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ((ssize_t)bytes.size(),
+                  ::pwrite(fd, bytes.data(), bytes.size(), offset));
+        ::close(fd);
+    }
+
+    /** Restores the flags the tests set. */
+    GFLAGS_NS::FlagSaver _flag_saver;
+    std::unique_ptr<braft::ConfigurationManager> _configuration_manager;
+    std::unique_ptr<braft::SegmentLogStorage> _storage;
+};
+
+TEST_F(PreallocatedLogTest, load_ends_at_the_zero_tail) {
+    wait_for_spare();
+    append(10, 100);
+    const char* path = "./data/log_inprogress_00000000000000000001";
+    ASSERT_EQ(kSegmentBytes, file_size(path));
+
+    crash();
+    ASSERT_EQ(0, open());
+    check_entries(10, 100);
+    ASSERT_EQ(10 * (24 + 100), file_size(path));
+
+    append(10, 100);
+    crash();
+    ASSERT_EQ(0, open());
+    check_entries(20, 100);
+}
+
+TEST_F(PreallocatedLogTest, segments_are_trimmed_when_closed) {
+    // Several segments, some from a spare and some not.
+    for (int i = 0; i < 40; ++i) {
+        append(50, 1000);
+    }
+    wait_for_spare();
+    append(300, 1000);
+    ASSERT_GT(_storage->_segments.size(), 5u);
+    for (auto& index_and_segment : _storage->_segments) {
+        const braft::Segment& segment = *index_and_segment.second;
+        char path[128];
+        snprintf(path, sizeof(path), "./data/log_%020" PRId64 "_%020" PRId64,
+                 segment._first_index, segment._last_index.load());
+        ASSERT_EQ(segment._bytes, file_size(path));
+    }
+    crash();
+    ASSERT_EQ(0, open());
+    check_entries(2300, 1000);
+}
+
+TEST_F(PreallocatedLogTest, a_closed_segment_is_synced) {
+    // One batch that fills several segments: the sync at its end covers the
+    // last one only.
+    for (const bool preallocate : {true, false}) {
+        crash();
+        ::system("rm -rf data");
+        braft::FLAGS_raft_preallocate_segments = preallocate;
+        ASSERT_EQ(0, open());
+        append(2000, 1000);
+        ASSERT_GT(_storage->_segments.size(), 5u);
+        for (auto& index_and_segment : _storage->_segments) {
+            ASSERT_EQ(0, index_and_segment.second->_unsynced_bytes)
+                << "segment from " << index_and_segment.first
+                << " preallocate " << preallocate;
+        }
+    }
+}
+
+TEST_F(PreallocatedLogTest, a_torn_body_ends_the_log) {
+    wait_for_spare();
+    append(10, 1000);
+    crash();
+    // Entry 6's body reached the disk only up to a sector boundary.
+    const off_t entry = 5 * (24 + 1000);
+    const off_t sector = (entry + 24 + 511) / 512 * 512;
+    overwrite(sector, std::string(kSegmentBytes - sector, 0));
+    ASSERT_EQ(0, open());
+    check_entries(5, 1000);
+}
+
+TEST_F(PreallocatedLogTest, a_torn_header_ends_the_log) {
+    // Every way a header can cross a sector boundary.
+    for (int cut = 1; cut < 24; ++cut) {
+        crash();
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+        wait_for_spare();
+        // Entry 2's header starts `cut' bytes before a boundary.
+        const size_t body_bytes = 1024 - cut - 24;
+        append(3, body_bytes);
+        crash();
+        overwrite(1024, std::string(kSegmentBytes - 1024, 0));
+        ASSERT_EQ(0, open()) << "cut " << cut;
+        check_entries(1, body_bytes);
+        append(3, body_bytes);
+        check_entries(4, body_bytes);
+    }
+}
+
+TEST_F(PreallocatedLogTest, a_header_torn_at_its_start_ends_the_log) {
+    wait_for_spare();
+    // Entry 1's body is all zeros, as if never written, so only entry 2's
+    // header shows that its first sector did not reach the disk.
+    braft::LogEntry* entry = new braft::LogEntry();
+    entry->type = braft::ENTRY_TYPE_DATA;
+    entry->id = braft::LogId(1, 1);
+    entry->data.append(std::string(1024 - 12 - 24, 0));
+    ASSERT_EQ(1, _storage->append_entries({entry}, NULL));
+    entry->Release();
+    append(3, 1000);
+    crash();
+    overwrite(512, std::string(512, 0));
+    ASSERT_EQ(0, open());
+    ASSERT_EQ(1, _storage->last_log_index());
+}
+
+TEST_F(PreallocatedLogTest, a_corrupted_header_fails_the_load) {
+    wait_for_spare();
+    append(10, 1000);
+    crash();
+    // Not something a crash leaves: part of a sector has other bytes.
+    overwrite(5 * (24 + 1000) + 9, "\x7f");
+    ASSERT_NE(0, open());
+}
+
+TEST_F(PreallocatedLogTest, a_corrupted_body_does_not_end_the_log) {
+    wait_for_spare();
+    append(10, 1000);
+    crash();
+    // The entries after the corrupted one may have been acknowledged.
+    overwrite(5 * (24 + 1000) + 24 + 9, "\x7f");
+    ASSERT_EQ(0, open());
+    ASSERT_EQ(10, _storage->last_log_index());
+    ASSERT_TRUE(_storage->get_entry(6) == NULL);
+}
+
+TEST_F(PreallocatedLogTest, any_sectors_lost_from_the_last_batch) {
+    // The test decides which sectors reach the disk, so no sync is needed.
+    braft::FLAGS_raft_sync = false;
+    const char* path = "./data/log_inprogress_00000000000000000001";
+    for (int round = 0; round < 200; ++round) {
+        crash();
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+        wait_for_spare();
+        std::mt19937 rng(round);
+        // Bodies of any size; about half of them are all zeros.
+        std::vector<std::string> bodies(1 + rng() % 40);
+        for (std::string& body : bodies) {
+            body.resize(rng() % 1500);
+            const bool zeros = rng() % 2;
+            for (char& c : body) {
+                c = zeros ? 0 : rng() % 256;
+            }
+        }
+        // The first batch is on the disk completely.
+        const size_t synced = rng() % bodies.size();
+        std::string before(kSegmentBytes, 0);
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            if (i > 0 && i == synced) {
+                ASSERT_TRUE(butil::ReadFileToString(butil::FilePath(path), &before));
+            }
+            braft::LogEntry* entry = new braft::LogEntry();
+            entry->type = braft::ENTRY_TYPE_DATA;
+            entry->id = braft::LogId(i + 1, 1);
+            entry->data.append(bodies[i]);
+            ASSERT_EQ(1, _storage->append_entries({entry}, NULL));
+            entry->Release();
+        }
+        crash();
+        // Of the rest, any subset of the sectors.
+        for (size_t sector = 0; sector < before.size(); sector += 512) {
+            if (rng() % 8 == 0) {
+                overwrite(sector, before.substr(sector, 512));
+            }
+        }
+        ASSERT_EQ(0, open()) << "round " << round;
+        ASSERT_GE(_storage->last_log_index(), (int64_t)synced) << "round " << round;
+        for (int64_t i = 1; i <= _storage->last_log_index(); ++i) {
+            braft::LogEntry* entry = _storage->get_entry(i);
+            ASSERT_TRUE(entry != NULL) << "round " << round << " index " << i;
+            ASSERT_EQ(bodies[i - 1], entry->data.to_string());
+            entry->Release();
+        }
+    }
+}
+
+TEST_F(PreallocatedLogTest, a_spare_left_by_a_crash_is_removed) {
+    wait_for_spare();
+    crash();
+    braft::FLAGS_raft_preallocate_segments = false;
+    ASSERT_EQ(0, open());
+    ASSERT_NE(0, ::access("./data/prealloc_segment.ready.tmp", F_OK));
+    append(10, 100);
+    check_entries(10, 100);
 }

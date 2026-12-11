@@ -18,6 +18,7 @@
 #ifndef  BRAFT_FSYNC_H
 #define  BRAFT_FSYNC_H
 
+#include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <gflags/gflags.h>
@@ -29,25 +30,43 @@ namespace braft {
 DECLARE_bool(raft_use_fsync_rather_than_fdatasync);
 DECLARE_bool(raft_use_bthread_fsync);
 
-inline int raft_fsync(int fd) {
-    if (FLAGS_raft_use_fsync_rather_than_fdatasync) {
-        if (FLAGS_raft_use_bthread_fsync) {
-            int res = bthread_fsync(fd);
-            if (res == -1) {
-                return fsync(fd);
-            }
-            return res;
+/**
+ * @brief fsync or fdatasync. With --raft_use_bthread_fsync, a call on a brpc
+ * worker with an io_uring blocks only the calling bthread.
+ * @param fd The file or directory.
+ * @param datasync true for fdatasync.
+ * @return 0 on success, -1 on failure with errno set.
+ */
+inline int bthread_or_blocking_sync(int fd, bool datasync) {
+    if (FLAGS_raft_use_bthread_fsync) {
+        const int res = datasync ? bthread_fdatasync(fd) : bthread_fsync(fd);
+        if (res == 0) {
+            return 0;
         }
-        else {
-            return fsync(fd);
+        if (res != -1) {
+            // The ring reports the error as a negative errno.
+            errno = -res;
+            return -1;
         }
-    } else {
-#ifdef __APPLE__
-        return fcntl(fd, F_FULLFSYNC);
-#else
-        return fdatasync(fd);
-#endif
+        // -1: nothing was submitted, usually because this thread has no
+        // io_uring.
     }
+#ifdef __APPLE__
+    return datasync ? fcntl(fd, F_FULLFSYNC) : fsync(fd);
+#else
+    return datasync ? fdatasync(fd) : fsync(fd);
+#endif
+}
+
+/**
+ * @brief Syncs a file with fsync or fdatasync, as
+ * --raft_use_fsync_rather_than_fdatasync says.
+ * @param fd The file.
+ * @return 0 on success, -1 on failure with errno set.
+ */
+inline int raft_fsync(int fd) {
+    return bthread_or_blocking_sync(
+        fd, !FLAGS_raft_use_fsync_rather_than_fdatasync);
 }
 
 inline bool raft_sync_meta() {
