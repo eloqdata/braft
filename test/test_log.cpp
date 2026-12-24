@@ -1363,6 +1363,20 @@ protected:
     }
 
     /**
+     * @brief Appends one entry.
+     * @param body Its body.
+     * @param term Its term.
+     */
+    void append_body(const std::string& body, int64_t term = 1) {
+        braft::LogEntry* entry = new braft::LogEntry();
+        entry->type = braft::ENTRY_TYPE_DATA;
+        entry->id = braft::LogId(_storage->last_log_index() + 1, term);
+        entry->data.append(body);
+        ASSERT_EQ(1, _storage->append_entries({entry}, NULL));
+        entry->Release();
+    }
+
+    /**
      * @brief Checks that the log ends at an entry, and reads every entry.
      * @param last_index The last entry's index.
      * @param body_bytes The size of each body.
@@ -1485,20 +1499,59 @@ TEST_F(PreallocatedLogTest, a_torn_header_ends_the_log) {
 }
 
 TEST_F(PreallocatedLogTest, a_header_torn_at_its_start_ends_the_log) {
-    wait_for_spare();
-    // Entry 1's body is all zeros, as if never written, so only entry 2's
-    // header shows that its first sector did not reach the disk.
-    braft::LogEntry* entry = new braft::LogEntry();
-    entry->type = braft::ENTRY_TYPE_DATA;
-    entry->id = braft::LogId(1, 1);
-    entry->data.append(std::string(1024 - 12 - 24, 0));
-    ASSERT_EQ(1, _storage->append_entries({entry}, NULL));
-    entry->Release();
-    append(3, 1000);
-    crash();
-    overwrite(512, std::string(512, 0));
-    ASSERT_EQ(0, open());
-    ASSERT_EQ(1, _storage->last_log_index());
+    // The term's first byte is not zero, so losing it damages the header.
+    const int64_t term = (1LL << 56) + 1;
+    for (int cut = 1; cut < 24; ++cut) {
+        crash();
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+        wait_for_spare();
+        // Entry 1's body is all zeros, as if never written, so only entry 2's
+        // header, which starts `cut' bytes before a boundary, shows that the
+        // sector did not reach the disk.
+        append_body(std::string(1024 - cut - 24, 0), term);
+        append_body(std::string(1000, 'x'), term);
+        append_body(std::string(1000, 'y'), term);
+        crash();
+        overwrite(512, std::string(512, 0));
+        ASSERT_EQ(0, open()) << "cut " << cut;
+        ASSERT_EQ(1, _storage->last_log_index()) << "cut " << cut;
+    }
+}
+
+TEST_F(PreallocatedLogTest, a_corrupted_header_across_sectors_fails_the_load) {
+    // The part of the header before the boundary can be zeros without any
+    // damage: a small term starts with up to seven of them.
+    for (int cut = 1; cut < 24; ++cut) {
+        crash();
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+        wait_for_spare();
+        append_body(std::string(1024 - cut - 24, 'x'));
+        append(3, 1000);
+        crash();
+        overwrite(1024 - cut + 9, "\x7f");
+        ASSERT_NE(0, open()) << "cut " << cut;
+    }
+}
+
+TEST_F(PreallocatedLogTest, zeros_at_the_ends_of_a_corrupted_entry_do_not_end_the_log) {
+    for (int edge = 1; edge < 24; ++edge) {
+        crash();
+        ::system("rm -rf data");
+        ASSERT_EQ(0, open());
+        wait_for_spare();
+        // Entry 2 starts `edge' bytes before a boundary and its body ends with
+        // `edge' zeros after another one.
+        append_body(std::string(1024 - edge - 24, 'x'));
+        append_body(std::string(1000 + edge, 'y') + std::string(edge, 0));
+        append(3, 1000);
+        crash();
+        overwrite(1024 - edge + 24 + 9, "\x7f");
+        ASSERT_EQ(0, open()) << "edge " << edge;
+        ASSERT_EQ(5, _storage->last_log_index()) << "edge " << edge;
+        ASSERT_TRUE(_storage->get_entry(2) == NULL) << "edge " << edge;
+    }
 }
 
 TEST_F(PreallocatedLogTest, a_corrupted_header_fails_the_load) {
@@ -1531,6 +1584,8 @@ TEST_F(PreallocatedLogTest, any_sectors_lost_from_the_last_batch) {
         ASSERT_EQ(0, open());
         wait_for_spare();
         std::mt19937 rng(round);
+        // Small terms start with zero bytes, large ones do not.
+        const int64_t term = 1LL << (rng() % 63);
         // Bodies of any size; about half of them are all zeros.
         std::vector<std::string> bodies(1 + rng() % 40);
         for (std::string& body : bodies) {
@@ -1547,12 +1602,7 @@ TEST_F(PreallocatedLogTest, any_sectors_lost_from_the_last_batch) {
             if (i > 0 && i == synced) {
                 ASSERT_TRUE(butil::ReadFileToString(butil::FilePath(path), &before));
             }
-            braft::LogEntry* entry = new braft::LogEntry();
-            entry->type = braft::ENTRY_TYPE_DATA;
-            entry->id = braft::LogId(i + 1, 1);
-            entry->data.append(bodies[i]);
-            ASSERT_EQ(1, _storage->append_entries({entry}, NULL));
-            entry->Release();
+            append_body(bodies[i], term);
         }
         crash();
         // Of the rest, any subset of the sectors.

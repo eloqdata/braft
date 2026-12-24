@@ -135,17 +135,28 @@ friend class butil::RefCountedThreadSafe<Segment>;
                     size_t size_hint) const;
 
     /**
-     * @brief Whether a crash explains why an entry fails its checksum.
+     * @brief Whether an entry that fails its checksum was only partly written
+     * before a crash.
      *
-     * A crash can leave only some of an entry's sectors on the disk. In a
-     * preallocated segment the other sectors still hold zeros. Any other
-     * damage is corruption.
+     * A disk writes a sector completely or not at all, and in a preallocated
+     * segment a sector that was never written holds zeros. So the entry is
+     * torn if one of its sectors is all zeros. Where the entry covers only
+     * part of a sector, a complete entry can have zeros too:
+     * - The leading bytes of the term, if the entry starts just before a
+     *   sector boundary. They do not count if the previous term has zeros
+     *   there as well.
+     * - The end of the body, just after a boundary. It counts only if the rest
+     *   of the sector is zeros as well.
+     *
+     * @note Corruption still looks like a torn write if it zeroes a whole
+     * sector, or if the damaged entry has a sector of zeros of its own.
      *
      * @param offset Where the entry starts in the file.
      * @param length The length to check: the whole entry, or only its header.
-     * @return true if one sector's part of that range is all zeros.
+     * @param prev_term The term of the entry before it, 0 if there is none.
+     * @return true if a sector of that range was never written.
      */
-    bool _is_torn(off_t offset, size_t length) const;
+    bool _is_torn(off_t offset, size_t length, int64_t prev_term) const;
 
     int _get_meta(int64_t index, LogMeta* meta) const;
 

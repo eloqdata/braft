@@ -456,18 +456,32 @@ int Segment::_load_entry(off_t offset, EntryHeader* head, butil::IOBuf* data,
     return 0;
 }
 
-bool Segment::_is_torn(off_t offset, size_t length) const {
+bool Segment::_is_torn(off_t offset, size_t length, int64_t prev_term) const {
     // The smallest unit that a disk writes completely or not at all.
     const off_t SECTOR_SIZE = 512;
+    const off_t end = offset + length;
+    // The end of the last sector. The file may end before it.
+    const off_t read_end = (end + SECTOR_SIZE - 1) / SECTOR_SIZE * SECTOR_SIZE;
     butil::IOPortal portal;
-    if (file_pread(&portal, _fd, offset, length) != (ssize_t)length) {
+    const ssize_t n = file_pread(&portal, _fd, offset, read_end - offset);
+    if (n < (ssize_t)length) {
         return false;
     }
     const std::string bytes = portal.to_string();
-    const off_t end = offset + length;
-    for (off_t begin = offset; begin < end; ) {
+
+    off_t begin = offset;
+    const size_t first_length = SECTOR_SIZE - offset % SECTOR_SIZE;
+    if (first_length < sizeof(prev_term) &&
+        (uint64_t)prev_term >> (8 * (sizeof(prev_term) - first_length)) == 0) {
+        // The first sector holds only leading bytes of the term. The previous
+        // term has zeros there, so a complete entry has them too.
+        begin += first_length;
+    }
+    while (begin < end) {
+        // The last sector is checked to its end: if the next entry left bytes
+        // there, the sector was written.
         const off_t sector_end = std::min(
-            (begin / SECTOR_SIZE + 1) * SECTOR_SIZE, end);
+            (begin / SECTOR_SIZE + 1) * SECTOR_SIZE, offset + (off_t)n);
         const auto first = bytes.begin() + (begin - offset);
         const auto last = bytes.begin() + (sector_end - offset);
         if (std::all_of(first, last, [](char c) { return c == 0; })) {
@@ -535,6 +549,8 @@ int Segment::load(ConfigurationManager* configuration_manager) {
     int64_t entry_off = 0;
     int64_t actual_last_index = _first_index - 1;
     for (int64_t i = _first_index; entry_off < file_size; i++) {
+        const int64_t prev_term =
+            _offset_and_term.empty() ? 0 : _offset_and_term.back().second;
         EntryHeader header;
         const int rc = _load_entry(entry_off, &header, NULL, ENTRY_HEADER_SIZE);
         if (rc > 0) {
@@ -542,7 +558,7 @@ int Segment::load(ConfigurationManager* configuration_manager) {
             break;
         }
         if (rc < 0) {
-            if (_is_open && _is_torn(entry_off, ENTRY_HEADER_SIZE)) {
+            if (_is_open && _is_torn(entry_off, ENTRY_HEADER_SIZE, prev_term)) {
                 LOG(WARNING) << "The log ends at a torn entry header, path: "
                              << _path << " offset: " << entry_off;
                 break;
@@ -563,7 +579,7 @@ int Segment::load(ConfigurationManager* configuration_manager) {
             // is only partly on the disk. The log ends before such an entry.
             butil::IOBuf body;
             if (_load_entry(entry_off, NULL, &body, skip_len) != 0 &&
-                _is_torn(entry_off, skip_len)) {
+                _is_torn(entry_off, skip_len, prev_term)) {
                 LOG(WARNING) << "The log ends at a torn entry, path: " << _path
                              << " offset: " << entry_off;
                 break;
