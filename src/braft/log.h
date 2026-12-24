@@ -149,7 +149,8 @@ friend class butil::RefCountedThreadSafe<Segment>;
      *   of the sector is zeros as well.
      *
      * @note Corruption still looks like a torn write if it zeroes a whole
-     * sector, or if the damaged entry has a sector of zeros of its own.
+     * sector, or if the damaged entry has a sector of zeros of its own. load()
+     * therefore asks only with --raft_preallocate_segments on.
      *
      * @param offset Where the entry starts in the file.
      * @param length The length to check: the whole entry, or only its header.
@@ -157,6 +158,15 @@ friend class butil::RefCountedThreadSafe<Segment>;
      * @return true if a sector of that range was never written.
      */
     bool _is_torn(off_t offset, size_t length, int64_t prev_term) const;
+
+    /**
+     * @brief Whether the file holds only zeros from an offset on, like the
+     * unused tail of a preallocated segment.
+     * @param offset Where to start.
+     * @param file_size The size of the file.
+     * @return true if there are only zeros, false also if reading fails.
+     */
+    bool _is_zero_to_end(off_t offset, off_t file_size) const;
 
     int _get_meta(int64_t index, LogMeta* meta) const;
 

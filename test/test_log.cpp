@@ -1534,9 +1534,15 @@ TEST_F(PreallocatedLogTest, a_cut_is_synced_before_the_next_append) {
         }
         append(10, 1000);
         crash();
-        // Entry 9's body lost a sector.
+        // Entry 9 is torn: in a preallocated file its body lost a sector, a
+        // file that grows just ends inside it.
         const off_t entry = 8 * (24 + 1000);
-        overwrite((entry + 24 + 511) / 512 * 512, std::string(512, 0));
+        if (preallocate) {
+            overwrite((entry + 24 + 511) / 512 * 512, std::string(512, 0));
+        } else {
+            ASSERT_EQ(0, ::truncate(
+                "./data/log_inprogress_00000000000000000001", entry + 500));
+        }
         forget_fsyncs();
         ASSERT_EQ(0, open());
         check_entries(8, 1000);
@@ -1689,6 +1695,51 @@ TEST_F(PreallocatedLogTest, any_sectors_lost_from_the_last_batch) {
             ASSERT_TRUE(entry != NULL) << "round " << round << " index " << i;
             ASSERT_EQ(bodies[i - 1], entry->data.to_string());
             entry->Release();
+        }
+    }
+}
+
+TEST_F(PreallocatedLogTest, a_preallocated_segment_loads_with_the_flag_off) {
+    // As in a rollback after a normal stop: only the zero tail is cut.
+    wait_for_spare();
+    append(10, 1000);
+    crash();
+    braft::FLAGS_raft_preallocate_segments = false;
+    ASSERT_EQ(0, open());
+    check_entries(10, 1000);
+    ASSERT_EQ(10 * (24 + 1000),
+              file_size("./data/log_inprogress_00000000000000000001"));
+}
+
+TEST_F(PreallocatedLogTest, with_the_flag_off_a_zeroed_sector_is_corruption) {
+    // Entry 6 starts at a sector boundary.
+    const off_t entry = 5 * (24 + 1000);
+    for (const bool preallocate : {true, false}) {
+        for (const off_t sector : {entry, entry + 512}) {
+            crash();
+            ::system("rm -rf data");
+            braft::FLAGS_raft_preallocate_segments = preallocate;
+            ASSERT_EQ(0, open());
+            if (preallocate) {
+                wait_for_spare();
+            }
+            append(10, 1000);
+            crash();
+            overwrite(sector, std::string(512, 0));
+            braft::FLAGS_raft_preallocate_segments = false;
+            if (sector == entry) {
+                // The header is lost.
+                ASSERT_NE(0, open()) << "preallocate " << preallocate;
+            } else {
+                ASSERT_EQ(0, open()) << "preallocate " << preallocate;
+                ASSERT_EQ(10, _storage->last_log_index());
+                ASSERT_TRUE(_storage->get_entry(6) == NULL);
+            }
+            // With the flag on, the log ends at the entry.
+            crash();
+            braft::FLAGS_raft_preallocate_segments = true;
+            ASSERT_EQ(0, open());
+            check_entries(5, 1000);
         }
     }
 }

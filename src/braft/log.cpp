@@ -72,7 +72,9 @@ DEFINE_bool(raft_preallocate_segments, false,
             "raft_max_segment_size bytes, prepared in the background, so that "
             "appends overwrite existing blocks. Together with "
             "--raft_use_fsync_rather_than_fdatasync=false, syncing an append "
-            "then needs no filesystem metadata update.");
+            "then needs no filesystem metadata update. An entry that a machine "
+            "crash left half-written is recognized only while this is on: "
+            "after such a crash, load the log once before turning it off.");
 
 int ftruncate_uninterrupted(int fd, off_t length);
 
@@ -513,6 +515,25 @@ bool Segment::_is_torn(off_t offset, size_t length, int64_t prev_term) const {
     return false;
 }
 
+bool Segment::_is_zero_to_end(off_t offset, off_t file_size) const {
+    const off_t CHUNK_SIZE = 256 * 1024;
+    while (offset < file_size) {
+        butil::IOPortal portal;
+        const ssize_t n = file_pread(
+            &portal, _fd, offset, std::min(CHUNK_SIZE, file_size - offset));
+        if (n <= 0) {
+            return false;
+        }
+        const std::string bytes = portal.to_string();
+        if (!std::all_of(bytes.begin(), bytes.end(),
+                         [](char c) { return c == 0; })) {
+            return false;
+        }
+        offset += n;
+    }
+    return true;
+}
+
 int Segment::_get_meta(int64_t index, LogMeta* meta) const {
     BAIDU_SCOPED_LOCK(_mutex);
     if (index > _last_index.load(butil::memory_order_relaxed) 
@@ -569,6 +590,10 @@ int Segment::load(ConfigurationManager* configuration_manager) {
     int64_t file_size = st_buf.st_size;
     int64_t entry_off = 0;
     int64_t actual_last_index = _first_index - 1;
+    // With the flag off, zeros inside the log are corruption. The segment may
+    // still be a preallocated one, from before the flag was turned off, so
+    // zeros up to the end of the file are its unused tail.
+    const bool may_be_torn = _is_open && FLAGS_raft_preallocate_segments;
     for (int64_t i = _first_index; entry_off < file_size; i++) {
         const int64_t prev_term =
             _offset_and_term.empty() ? 0 : _offset_and_term.back().second;
@@ -576,10 +601,17 @@ int Segment::load(ConfigurationManager* configuration_manager) {
         const int rc = _load_entry(entry_off, &header, NULL, ENTRY_HEADER_SIZE);
         if (rc > 0) {
             // The last log was not completely written, which should be truncated
+            if (!FLAGS_raft_preallocate_segments &&
+                file_size - entry_off >= (int64_t)ENTRY_HEADER_SIZE &&
+                !_is_zero_to_end(entry_off, file_size)) {
+                LOG(ERROR) << "Found a header of zeros with data after it, path: "
+                           << _path << " offset: " << entry_off;
+                ret = -1;
+            }
             break;
         }
         if (rc < 0) {
-            if (_is_open && _is_torn(entry_off, ENTRY_HEADER_SIZE, prev_term)) {
+            if (may_be_torn && _is_torn(entry_off, ENTRY_HEADER_SIZE, prev_term)) {
                 LOG(WARNING) << "The log ends at a torn entry header, path: "
                              << _path << " offset: " << entry_off;
                 break;
@@ -594,7 +626,7 @@ int Segment::load(ConfigurationManager* configuration_manager) {
             // truncated
             break;
         }
-        if (_is_open && header.type != ENTRY_TYPE_CONFIGURATION) {
+        if (may_be_torn && header.type != ENTRY_TYPE_CONFIGURATION) {
             // In a preallocated segment the file size does not show how much
             // was written: a crash can leave a valid header with a body that
             // is only partly on the disk. The log ends before such an entry.
