@@ -253,6 +253,27 @@ int ftruncate_uninterrupted(int fd, off_t length) {
     return rc;
 }
 
+/**
+ * @brief Cuts entries off the end of a segment file and syncs the file.
+ *
+ * The cut must be durable before the next append. The sync of an append writes
+ * the new bytes before the filesystem commits the file's size. If a crash
+ * comes between the two and the cut is not durable, the file is back at its
+ * old size: the new entry runs into bytes of the old ones, and load() takes it
+ * for corruption.
+ *
+ * @param fd The segment file.
+ * @param length The size to cut it to.
+ * @return 0 on success, -1 on failure (errno set).
+ */
+static int cut_and_sync(int fd, off_t length) {
+    const int rc = ftruncate_uninterrupted(fd, length);
+    if (rc != 0 || !FLAGS_raft_sync) {
+        return rc;
+    }
+    return bthread_or_blocking_sync(fd, false);
+}
+
 enum CheckSumType {
     CHECKSUM_MURMURHASH32 = 0,
     CHECKSUM_CRC32 = 1,   
@@ -639,7 +660,9 @@ int Segment::load(ConfigurationManager* configuration_manager) {
     if (entry_off != file_size) {
         LOG(INFO) << "truncate last uncompleted write entry, path: " << _path
             << " first_index: " << _first_index << " old_size: " << file_size << " new_size: " << entry_off;
-        ret = ftruncate_uninterrupted(_fd, entry_off);
+        ret = cut_and_sync(_fd, entry_off);
+        PLOG_IF(ERROR, ret != 0) << "Fail to cut " << path << " to "
+                                 << entry_off << " bytes";
     }
 
     // seek to end, for opening segment
@@ -1043,8 +1066,10 @@ int Segment::truncate(const int64_t last_index_kept) {
     }
 
     // truncate fd
-    int ret = ftruncate_uninterrupted(_fd, truncate_size);
+    int ret = cut_and_sync(_fd, truncate_size);
     if (ret < 0) {
+        PLOG(ERROR) << "Fail to cut the segment at first_index=" << _first_index
+                    << " to " << truncate_size << " bytes, path: " << _path;
         return ret;
     }
     // The file now ends at its last entry; later appends grow it again.

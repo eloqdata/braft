@@ -8,7 +8,10 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <sys/syscall.h>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -1288,6 +1291,25 @@ TEST_F(LogStorageTest, append_close_load_append_with_io_metric) {
     delete configuration_manager;
 }
 
+/** Guards g_size_at_fsync. */
+static std::mutex g_fsync_mutex;
+/** The size each file had when it was last fsynced, by inode. */
+static std::map<ino_t, off_t> g_size_at_fsync;
+
+/**
+ * @brief Replaces libc's fsync in this binary, to record what is synced.
+ * @param fd The file.
+ * @return What the system call returns.
+ */
+extern "C" int fsync(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) == 0) {
+        std::lock_guard<std::mutex> lk(g_fsync_mutex);
+        g_size_at_fsync.insert_or_assign(st.st_ino, st.st_size);
+    }
+    return syscall(SYS_fsync, fd);
+}
+
 /**
  * @brief Tests of --raft_preallocate_segments: what a crash can leave in a
  * preallocated segment, and what loading it makes of that.
@@ -1406,6 +1428,26 @@ protected:
         ::close(fd);
     }
 
+    /** @brief Forgets the fsyncs so far. */
+    void forget_fsyncs() {
+        std::lock_guard<std::mutex> lk(g_fsync_mutex);
+        g_size_at_fsync.clear();
+    }
+
+    /**
+     * @brief Looks up the last fsync of the first open segment.
+     * @return The file's size then, or -1 if it was not fsynced.
+     */
+    off_t size_at_fsync() {
+        struct stat st;
+        if (::stat("./data/log_inprogress_00000000000000000001", &st) != 0) {
+            return -1;
+        }
+        std::lock_guard<std::mutex> lk(g_fsync_mutex);
+        const auto it = g_size_at_fsync.find(st.st_ino);
+        return it == g_size_at_fsync.end() ? -1 : it->second;
+    }
+
     /** Restores the flags the tests set. */
     GFLAGS_NS::FlagSaver _flag_saver;
     std::unique_ptr<braft::ConfigurationManager> _configuration_manager;
@@ -1477,6 +1519,35 @@ TEST_F(PreallocatedLogTest, a_torn_body_ends_the_log) {
     overwrite(sector, std::string(kSegmentBytes - sector, 0));
     ASSERT_EQ(0, open());
     check_entries(5, 1000);
+}
+
+TEST_F(PreallocatedLogTest, a_cut_is_synced_before_the_next_append) {
+    // Otherwise a crash during the sync of that append can bring the old bytes
+    // back behind it.
+    for (const bool preallocate : {true, false}) {
+        crash();
+        ::system("rm -rf data");
+        braft::FLAGS_raft_preallocate_segments = preallocate;
+        ASSERT_EQ(0, open());
+        if (preallocate) {
+            wait_for_spare();
+        }
+        append(10, 1000);
+        crash();
+        // Entry 9's body lost a sector.
+        const off_t entry = 8 * (24 + 1000);
+        overwrite((entry + 24 + 511) / 512 * 512, std::string(512, 0));
+        forget_fsyncs();
+        ASSERT_EQ(0, open());
+        check_entries(8, 1000);
+        ASSERT_EQ(entry, size_at_fsync()) << "preallocate " << preallocate;
+
+        forget_fsyncs();
+        ASSERT_EQ(0, _storage->truncate_suffix(5));
+        check_entries(5, 1000);
+        ASSERT_EQ(5 * (24 + 1000), size_at_fsync())
+            << "preallocate " << preallocate;
+    }
 }
 
 TEST_F(PreallocatedLogTest, a_torn_header_ends_the_log) {
