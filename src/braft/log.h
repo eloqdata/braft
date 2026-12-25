@@ -21,6 +21,8 @@
 
 #include <vector>
 #include <map>
+#include <memory>
+#include <string>
 #include <butil/memory/ref_counted.h>
 #include <butil/atomicops.h>
 #include <butil/iobuf.h>
@@ -52,6 +54,20 @@ public:
 
     // create open segment
     int create();
+
+    /**
+     * @brief Creates the open segment from a zero-filled, fsynced spare file
+     * (--raft_preallocate_segments) instead of an empty one.
+     *
+     * Appends then overwrite blocks that already exist, so an fdatasync of the
+     * segment needs no filesystem metadata update. The spare is renamed to the
+     * open segment's name and the directory is synced, so the name is durable
+     * before any entry in the file is.
+     *
+     * @param spare_path The spare file; renamed away on success.
+     * @return 0 on success, -1 on failure (the caller then calls create()).
+     */
+    int create_preallocated(const std::string& spare_path);
 
     // load open or closed segment
     // open fd, load index, truncate uncompleted entry
@@ -118,6 +134,40 @@ friend class butil::RefCountedThreadSafe<Segment>;
     int _load_entry(off_t offset, EntryHeader *head, butil::IOBuf *body, 
                     size_t size_hint) const;
 
+    /**
+     * @brief Whether an entry that fails its checksum was only partly written
+     * before a crash.
+     *
+     * A disk writes a sector completely or not at all, and in a preallocated
+     * segment a sector that was never written holds zeros. So the entry is
+     * torn if one of its sectors is all zeros. Where the entry covers only
+     * part of a sector, a complete entry can have zeros too:
+     * - The leading bytes of the term, if the entry starts just before a
+     *   sector boundary. They do not count if the previous term has zeros
+     *   there as well.
+     * - The end of the body, just after a boundary. It counts only if the rest
+     *   of the sector is zeros as well.
+     *
+     * @note Corruption still looks like a torn write if it zeroes a whole
+     * sector, or if the damaged entry has a sector of zeros of its own. load()
+     * therefore asks only with --raft_preallocate_segments on.
+     *
+     * @param offset Where the entry starts in the file.
+     * @param length The length to check: the whole entry, or only its header.
+     * @param prev_term The term of the entry before it, 0 if there is none.
+     * @return true if a sector of that range was never written.
+     */
+    bool _is_torn(off_t offset, size_t length, int64_t prev_term) const;
+
+    /**
+     * @brief Whether the file holds only zeros from an offset on, like the
+     * unused tail of a preallocated segment.
+     * @param offset Where to start.
+     * @param file_size The size of the file.
+     * @return true if there are only zeros, false also if reading fails.
+     */
+    bool _is_zero_to_end(off_t offset, off_t file_size) const;
+
     int _get_meta(int64_t index, LogMeta* meta) const;
 
     int _truncate_meta_and_get_last(int64_t last);
@@ -128,6 +178,8 @@ friend class butil::RefCountedThreadSafe<Segment>;
     mutable raft_mutex_t _mutex;
     int _fd;
     bool _is_open;
+    /** The file is larger than _bytes, zero-filled past it (preallocated). */
+    bool _preallocated{false};
     const int64_t _first_index;
     butil::atomic<int64_t> _last_index;
     int _checksum_type;
@@ -140,6 +192,8 @@ friend class butil::RefCountedThreadSafe<Segment>;
     butil::IOBuf *_pieces[1024];
 };
 
+class SegmentPreallocator;
+
 // LogStorage use segmented append-only file, all data in disk, all index in memory.
 // append one log entry, only cause one disk write, every disk write will call fsync().
 //
@@ -151,22 +205,12 @@ class SegmentLogStorage : public LogStorage {
 public:
     typedef std::map<int64_t, scoped_refptr<Segment> > SegmentMap;
 
-    explicit SegmentLogStorage(const std::string& path, bool enable_sync = true)
-        : _path(path)
-        , _first_log_index(1)
-        , _last_log_index(0)
-        , _checksum_type(0)
-        , _enable_sync(enable_sync)
-    {} 
+    // Defined in log.cpp, where SegmentPreallocator is a complete type.
+    explicit SegmentLogStorage(const std::string& path, bool enable_sync = true);
 
-    SegmentLogStorage()
-        : _first_log_index(1)
-        , _last_log_index(0)
-        , _checksum_type(0)
-        , _enable_sync(true)
-    {}
+    SegmentLogStorage();
 
-    virtual ~SegmentLogStorage() {}
+    virtual ~SegmentLogStorage();
 
     // init logstorage, check consistency and integrity
     virtual int init(ConfigurationManager* configuration_manager);
@@ -214,6 +258,15 @@ public:
     void sync();
 private:
     scoped_refptr<Segment> open_segment();
+
+    /**
+     * @brief Creates the file of a new open segment, from the preallocated
+     * spare when one is ready, else empty.
+     * @param segment The new open segment.
+     * @return 0 on success, -1 on failure.
+     */
+    int create_segment_file(Segment* segment);
+
     int save_meta(const int64_t log_index);
     int load_meta();
     int list_segments(bool is_empty);
@@ -236,6 +289,8 @@ private:
     scoped_refptr<Segment> _open_segment;
     int _checksum_type;
     bool _enable_sync;
+    /** Keeps a spare segment file ready (--raft_preallocate_segments). */
+    std::unique_ptr<SegmentPreallocator> _preallocator;
 };
 
 }  //  namespace braft

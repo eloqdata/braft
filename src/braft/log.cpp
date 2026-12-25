@@ -27,6 +27,19 @@
 #include <butil/fd_utility.h>                        // butil::make_close_on_exec
 #include <brpc/reloadable_flags.h>             // 
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
 #include "braft/local_storage.pb.h"
 #include "braft/log_entry.h"
 #include "braft/protobuf_file.h"
@@ -54,6 +67,182 @@ BRPC_VALIDATE_GFLAG(raft_sync_segments, ::brpc::PassValidate);
 
 DEFINE_int32(log_segment_data_list_batch_size, 256, "Size of log segment data list batch");
 
+DEFINE_bool(raft_preallocate_segments, false,
+            "Create each open segment from a zero-filled spare file of "
+            "raft_max_segment_size bytes, prepared in the background, so that "
+            "appends overwrite existing blocks. Together with "
+            "--raft_use_fsync_rather_than_fdatasync=false, syncing an append "
+            "then needs no filesystem metadata update. An entry that a machine "
+            "crash left half-written is recognized only while this is on: "
+            "after such a crash, load the log once before turning it off.");
+
+int ftruncate_uninterrupted(int fd, off_t length);
+
+/**
+ * @brief Keeps one zero-filled, fsynced spare segment file ready in a log
+ * directory for --raft_preallocate_segments.
+ *
+ * A background thread writes the spare whenever none is ready: buffered zeros
+ * in paced chunks, each pushed to the disk right away so that the filling
+ * does not stall the appends on the same disk, then fsync (size and block map
+ * durable), then a rename from the filling name to the ready name.
+ *
+ * The zeros go through the page cache on purpose and their pages stay cached:
+ * an append that covers part of a page needs the rest of it, and for a page
+ * inside the file (unlike one past its end) the kernel would otherwise read it
+ * from the disk first.
+ *
+ * Both names end in ".tmp". SegmentLogStorage::list_segments removes such
+ * files at startup, so a spare left by a crash is never taken for a segment.
+ */
+class SegmentPreallocator {
+public:
+    /**
+     * @brief Starts the background thread.
+     * @param dir The log directory.
+     * @param size Size of a spare, in bytes.
+     */
+    SegmentPreallocator(const std::string& dir, int64_t size)
+        : _size(size),
+          _filling_path(dir + "/prealloc_segment.filling.tmp"),
+          _ready_path(dir + "/prealloc_segment.ready.tmp"),
+          _thread([this] { run(); }) {}
+
+    SegmentPreallocator(const SegmentPreallocator&) = delete;
+    SegmentPreallocator& operator=(const SegmentPreallocator&) = delete;
+
+    /** @brief Stops the background thread; a partial spare stays behind. */
+    ~SegmentPreallocator() {
+        {
+            std::lock_guard<std::mutex> lk(_mutex);
+            _stop = true;
+        }
+        _cv.notify_all();
+        _thread.join();
+    }
+
+    /**
+     * @brief Checks for a spare. A ready spare stays at spare_path() until the
+     * caller renames it and calls prepare_next().
+     * @return true if a spare is ready.
+     */
+    bool ready() {
+        std::lock_guard<std::mutex> lk(_mutex);
+        return _ready;
+    }
+
+    /** @return The path of the spare when ready() is true. */
+    const std::string& spare_path() const { return _ready_path; }
+
+    /** @brief Starts preparing the next spare, once this one is renamed. */
+    void prepare_next() {
+        {
+            std::lock_guard<std::mutex> lk(_mutex);
+            _ready = false;
+        }
+        _cv.notify_all();
+    }
+
+private:
+    /** Bytes written (and pushed to the disk) per chunk of a spare. */
+    static constexpr size_t kChunkBytes = 256 * 1024;
+    /** Pause after each chunk, so the filling leaves the disk to appends. */
+    static constexpr useconds_t kChunkPauseUs = 1000;
+
+    void run() {
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lk(_mutex);
+                _cv.wait(lk, [this] { return _stop || !_ready; });
+                if (_stop) {
+                    return;
+                }
+            }
+            const bool ok = fill_spare();
+            std::unique_lock<std::mutex> lk(_mutex);
+            if (ok) {
+                _ready = true;
+            } else if (!_stop) {
+                // Retry later; the segments are created empty meanwhile.
+                _cv.wait_for(lk, std::chrono::seconds(1), [this] { return _stop; });
+            }
+        }
+    }
+
+    /**
+     * @brief Writes a zero-filled spare and publishes it under the ready
+     * name.
+     * @return true if the spare is ready.
+     */
+    bool fill_spare() {
+        std::unique_ptr<char[]> zeros(new char[kChunkBytes]());
+
+        const int fd = ::open(_filling_path.c_str(),
+                              O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            PLOG(ERROR) << "Fail to create " << _filling_path;
+            return false;
+        }
+        bool ok = true;
+        for (int64_t off = 0; ok && off < _size; off += kChunkBytes) {
+            {
+                std::lock_guard<std::mutex> lk(_mutex);
+                if (_stop) {
+                    ok = false;
+                    break;
+                }
+            }
+            const size_t n = std::min<int64_t>(kChunkBytes, _size - off);
+            if (pwrite(fd, zeros.get(), n, off) != (ssize_t)n) {
+                PLOG(ERROR) << "Fail to zero-fill " << _filling_path;
+                ok = false;
+                break;
+            }
+            // Start this chunk's writeback now, so the final fsync does not
+            // put the whole spare on the disk at once. The pages stay cached.
+            sync_file_range(fd, off, n, SYNC_FILE_RANGE_WRITE);
+            usleep(kChunkPauseUs);
+        }
+        // fsync, not fdatasync: the size and the block map must be durable
+        // before appends rely on fdatasync alone.
+        ok = ok && ::fsync(fd) == 0;
+        ::close(fd);
+        if (ok && ::rename(_filling_path.c_str(), _ready_path.c_str()) != 0) {
+            PLOG(ERROR) << "Fail to rename " << _filling_path << " to "
+                        << _ready_path;
+            ok = false;
+        }
+        return ok;
+    }
+
+    const int64_t _size;              ///< Size of a spare, in bytes.
+    const std::string _filling_path;  ///< The spare while it is written.
+    const std::string _ready_path;    ///< The spare once it is ready.
+    std::mutex _mutex;                ///< Guards _ready and _stop.
+    std::condition_variable _cv;      ///< Signals a change of either.
+    bool _ready{false};               ///< A spare is at _ready_path.
+    bool _stop{false};                ///< Tells the thread to exit.
+    /** Runs run(). The last member: it starts once the others exist. */
+    std::thread _thread;
+};
+
+/**
+ * @brief fsyncs a directory, making renames and new names in it durable.
+ * @param dir The directory.
+ * @return 0 on success, -1 on failure (errno set).
+ */
+static int fsync_dir(const std::string& dir) {
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    const int rc = bthread_or_blocking_sync(fd, false);
+    const int saved_errno = errno;
+    ::close(fd);
+    errno = saved_errno;
+    return rc;
+}
+
 static bvar::LatencyRecorder g_open_segment_latency("raft_open_segment");
 static bvar::LatencyRecorder g_segment_append_entry_latency("raft_segment_append_entry");
 static bvar::LatencyRecorder g_sync_segment_latency("raft_sync_segment");
@@ -64,6 +253,27 @@ int ftruncate_uninterrupted(int fd, off_t length) {
         rc = ftruncate(fd, length);
     } while (rc == -1 && errno == EINTR);
     return rc;
+}
+
+/**
+ * @brief Cuts entries off the end of a segment file and syncs the file.
+ *
+ * The cut must be durable before the next append. The sync of an append writes
+ * the new bytes before the filesystem commits the file's size. If a crash
+ * comes between the two and the cut is not durable, the file is back at its
+ * old size: the new entry runs into bytes of the old ones, and load() takes it
+ * for corruption.
+ *
+ * @param fd The segment file.
+ * @param length The size to cut it to.
+ * @return 0 on success, -1 on failure (errno set).
+ */
+static int cut_and_sync(int fd, off_t length) {
+    const int rc = ftruncate_uninterrupted(fd, length);
+    if (rc != 0 || !FLAGS_raft_sync) {
+        return rc;
+    }
+    return bthread_or_blocking_sync(fd, false);
 }
 
 enum CheckSumType {
@@ -116,6 +326,39 @@ int Segment::create() {
     LOG_IF(INFO, _fd >= 0) << "Created new segment `" << path 
                            << "' with fd=" << _fd ;
     return _fd >= 0 ? 0 : -1;
+}
+
+int Segment::create_preallocated(const std::string& spare_path) {
+    if (!_is_open) {
+        CHECK(false) << "Create on a closed segment at first_index="
+                     << _first_index << " in " << _path;
+        return -1;
+    }
+
+    std::string path(_path);
+    butil::string_appendf(&path, "/" BRAFT_SEGMENT_OPEN_PATTERN, _first_index);
+    if (::rename(spare_path.c_str(), path.c_str()) != 0) {
+        PLOG(WARNING) << "Fail to rename `" << spare_path << "' to `" << path
+                      << '\'';
+        return -1;
+    }
+    // An fdatasync of the segment does not make its new name durable. Without
+    // this, a crash could leave acknowledged entries in a file that still has
+    // the spare's name.
+    if (fsync_dir(_path) != 0) {
+        PLOG(WARNING) << "Fail to fsync directory " << _path;
+        return -1;
+    }
+    _fd = ::open(path.c_str(), O_RDWR);
+    if (_fd < 0) {
+        PLOG(WARNING) << "Fail to open " << path;
+        return -1;
+    }
+    butil::make_close_on_exec(_fd);
+    _preallocated = true;
+    LOG(INFO) << "Created new segment `" << path
+              << "' from a preallocated file with fd=" << _fd;
+    return 0;
 }
 
 inline bool verify_checksum(int checksum_type,
@@ -190,6 +433,12 @@ int Segment::_load_entry(off_t offset, EntryHeader* head, butil::IOBuf* data,
                   .unpack32(data_len)
                   .unpack32(data_checksum)
                   .unpack32(header_checksum);
+    if (term == 0 && meta_field == 0 && data_len == 0 && data_checksum == 0 &&
+        header_checksum == 0) {
+        // Never written: the zero-filled tail of a preallocated segment. No
+        // entry has term 0, so this is the end of the entries, like EOF.
+        return 1;
+    }
     EntryHeader tmp;
     tmp.term = term;
     tmp.type = meta_field >> 24;
@@ -228,6 +477,61 @@ int Segment::_load_entry(off_t offset, EntryHeader* head, butil::IOBuf* data,
         data->swap(buf);
     }
     return 0;
+}
+
+bool Segment::_is_torn(off_t offset, size_t length, int64_t prev_term) const {
+    // The smallest unit that a disk writes completely or not at all.
+    const off_t SECTOR_SIZE = 512;
+    const off_t end = offset + length;
+    // The end of the last sector. The file may end before it.
+    const off_t read_end = (end + SECTOR_SIZE - 1) / SECTOR_SIZE * SECTOR_SIZE;
+    butil::IOPortal portal;
+    const ssize_t n = file_pread(&portal, _fd, offset, read_end - offset);
+    if (n < (ssize_t)length) {
+        return false;
+    }
+    const std::string bytes = portal.to_string();
+
+    off_t begin = offset;
+    const size_t first_length = SECTOR_SIZE - offset % SECTOR_SIZE;
+    if (first_length < sizeof(prev_term) &&
+        (uint64_t)prev_term >> (8 * (sizeof(prev_term) - first_length)) == 0) {
+        // The first sector holds only leading bytes of the term. The previous
+        // term has zeros there, so a complete entry has them too.
+        begin += first_length;
+    }
+    while (begin < end) {
+        // The last sector is checked to its end: if the next entry left bytes
+        // there, the sector was written.
+        const off_t sector_end = std::min(
+            (begin / SECTOR_SIZE + 1) * SECTOR_SIZE, offset + (off_t)n);
+        const auto first = bytes.begin() + (begin - offset);
+        const auto last = bytes.begin() + (sector_end - offset);
+        if (std::all_of(first, last, [](char c) { return c == 0; })) {
+            return true;
+        }
+        begin = sector_end;
+    }
+    return false;
+}
+
+bool Segment::_is_zero_to_end(off_t offset, off_t file_size) const {
+    const off_t CHUNK_SIZE = 256 * 1024;
+    while (offset < file_size) {
+        butil::IOPortal portal;
+        const ssize_t n = file_pread(
+            &portal, _fd, offset, std::min(CHUNK_SIZE, file_size - offset));
+        if (n <= 0) {
+            return false;
+        }
+        const std::string bytes = portal.to_string();
+        if (!std::all_of(bytes.begin(), bytes.end(),
+                         [](char c) { return c == 0; })) {
+            return false;
+        }
+        offset += n;
+    }
+    return true;
 }
 
 int Segment::_get_meta(int64_t index, LogMeta* meta) const {
@@ -286,14 +590,32 @@ int Segment::load(ConfigurationManager* configuration_manager) {
     int64_t file_size = st_buf.st_size;
     int64_t entry_off = 0;
     int64_t actual_last_index = _first_index - 1;
+    // With the flag off, zeros inside the log are corruption. The segment may
+    // still be a preallocated one, from before the flag was turned off, so
+    // zeros up to the end of the file are its unused tail.
+    const bool may_be_torn = _is_open && FLAGS_raft_preallocate_segments;
     for (int64_t i = _first_index; entry_off < file_size; i++) {
+        const int64_t prev_term =
+            _offset_and_term.empty() ? 0 : _offset_and_term.back().second;
         EntryHeader header;
         const int rc = _load_entry(entry_off, &header, NULL, ENTRY_HEADER_SIZE);
         if (rc > 0) {
             // The last log was not completely written, which should be truncated
+            if (!FLAGS_raft_preallocate_segments &&
+                file_size - entry_off >= (int64_t)ENTRY_HEADER_SIZE &&
+                !_is_zero_to_end(entry_off, file_size)) {
+                LOG(ERROR) << "Found a header of zeros with data after it, path: "
+                           << _path << " offset: " << entry_off;
+                ret = -1;
+            }
             break;
         }
         if (rc < 0) {
+            if (may_be_torn && _is_torn(entry_off, ENTRY_HEADER_SIZE, prev_term)) {
+                LOG(WARNING) << "The log ends at a torn entry header, path: "
+                             << _path << " offset: " << entry_off;
+                break;
+            }
             ret = rc;
             break;
         }
@@ -303,6 +625,18 @@ int Segment::load(ConfigurationManager* configuration_manager) {
             // The last log was not completely written and it should be
             // truncated
             break;
+        }
+        if (may_be_torn && header.type != ENTRY_TYPE_CONFIGURATION) {
+            // In a preallocated segment the file size does not show how much
+            // was written: a crash can leave a valid header with a body that
+            // is only partly on the disk. The log ends before such an entry.
+            butil::IOBuf body;
+            if (_load_entry(entry_off, NULL, &body, skip_len) != 0 &&
+                _is_torn(entry_off, skip_len, prev_term)) {
+                LOG(WARNING) << "The log ends at a torn entry, path: " << _path
+                             << " offset: " << entry_off;
+                break;
+            }
         }
         if (header.type == ENTRY_TYPE_CONFIGURATION) {
             butil::IOBuf data;
@@ -358,7 +692,9 @@ int Segment::load(ConfigurationManager* configuration_manager) {
     if (entry_off != file_size) {
         LOG(INFO) << "truncate last uncompleted write entry, path: " << _path
             << " first_index: " << _first_index << " old_size: " << file_size << " new_size: " << entry_off;
-        ret = ftruncate_uninterrupted(_fd, entry_off);
+        ret = cut_and_sync(_fd, entry_off);
+        PLOG_IF(ERROR, ret != 0) << "Fail to cut " << path << " to "
+                                 << entry_off << " bytes";
     }
 
     // seek to end, for opening segment
@@ -641,23 +977,35 @@ int Segment::close(bool will_sync) {
               << " raft_sync_segments: " << FLAGS_raft_sync_segments 
               << " will_sync: " << will_sync 
               << " path: " << new_path;
-    int ret = 0;
-    if (_last_index > _first_index) {
-        if (FLAGS_raft_sync_segments && will_sync) {
-            ret = raft_fsync(_fd);
+    // A batch of entries that spans several segments ends with a sync of the
+    // last segment only, so the entries it wrote here are synced now, before
+    // the batch is acknowledged.
+    if (will_sync && (FLAGS_raft_sync_segments ||
+                      (FLAGS_raft_sync && _unsynced_bytes > 0))) {
+        if (raft_fsync(_fd) != 0) {
+            PLOG(ERROR) << "Fail to sync " << old_path << " before closing it";
+            return -1;
         }
+        _unsynced_bytes = 0;
     }
-    if (ret == 0) {
-        _is_open = false;
-        const int rc = ::rename(old_path.c_str(), new_path.c_str());
-        LOG_IF(INFO, rc == 0) << "Renamed `" << old_path
-                              << "' to `" << new_path <<'\'';
-        LOG_IF(ERROR, rc != 0) << "Fail to rename `" << old_path
-                               << "' to `" << new_path <<"\', "
-                               << berror();
-        return rc;
+    if (_preallocated) {
+        // Drop the zero-filled tail, so that a closed segment ends at its last
+        // entry. If a crash undoes this, load() finds the tail and drops it.
+        if (ftruncate_uninterrupted(_fd, _bytes) != 0) {
+            PLOG(ERROR) << "Fail to truncate the preallocated tail of "
+                        << old_path;
+            return -1;
+        }
+        _preallocated = false;
     }
-    return ret;
+    _is_open = false;
+    const int rc = ::rename(old_path.c_str(), new_path.c_str());
+    LOG_IF(INFO, rc == 0) << "Renamed `" << old_path
+                          << "' to `" << new_path <<'\'';
+    LOG_IF(ERROR, rc != 0) << "Fail to rename `" << old_path
+                           << "' to `" << new_path <<"\', "
+                           << berror();
+    return rc;
 }
 
 std::string Segment::file_name() {
@@ -750,10 +1098,14 @@ int Segment::truncate(const int64_t last_index_kept) {
     }
 
     // truncate fd
-    int ret = ftruncate_uninterrupted(_fd, truncate_size);
+    int ret = cut_and_sync(_fd, truncate_size);
     if (ret < 0) {
+        PLOG(ERROR) << "Fail to cut the segment at first_index=" << _first_index
+                    << " to " << truncate_size << " bytes, path: " << _path;
         return ret;
     }
+    // The file now ends at its last entry; later appends grow it again.
+    _preallocated = false;
 
     // seek fd
     off_t ret_off = ::lseek(_fd, truncate_size, SEEK_SET);
@@ -820,7 +1172,40 @@ int SegmentLogStorage::init(ConfigurationManager* configuration_manager) {
         _last_log_index.store(0);
         ret = save_meta(1);
     }
+    // After list_segments, which removes a spare left by an earlier run.
+    if (ret == 0 && FLAGS_raft_preallocate_segments && !_preallocator) {
+        _preallocator.reset(
+            new SegmentPreallocator(_path, FLAGS_raft_max_segment_size));
+    }
     return ret;
+}
+
+SegmentLogStorage::SegmentLogStorage(const std::string& path, bool enable_sync)
+    : _path(path)
+    , _first_log_index(1)
+    , _last_log_index(0)
+    , _checksum_type(0)
+    , _enable_sync(enable_sync)
+{}
+
+SegmentLogStorage::SegmentLogStorage()
+    : _first_log_index(1)
+    , _last_log_index(0)
+    , _checksum_type(0)
+    , _enable_sync(true)
+{}
+
+SegmentLogStorage::~SegmentLogStorage() {}
+
+int SegmentLogStorage::create_segment_file(Segment* segment) {
+    if (_preallocator && _preallocator->ready()) {
+        const int rc = segment->create_preallocated(_preallocator->spare_path());
+        _preallocator->prepare_next();
+        if (rc == 0) {
+            return 0;
+        }
+    }
+    return segment->create();
 }
 
 int64_t SegmentLogStorage::last_log_index() {
@@ -1346,7 +1731,7 @@ scoped_refptr<Segment> SegmentLogStorage::open_segment() {
         BAIDU_SCOPED_LOCK(_mutex);
         if (!_open_segment) {
             _open_segment = new Segment(_path, last_log_index() + 1, _checksum_type);
-            if (_open_segment->create() != 0) {
+            if (create_segment_file(_open_segment.get()) != 0) {
                 _open_segment = NULL;
                 return NULL;
             }
@@ -1370,7 +1755,7 @@ scoped_refptr<Segment> SegmentLogStorage::open_segment() {
             if (prev_open_segment->close(_enable_sync) == 0) {
                 BAIDU_SCOPED_LOCK(_mutex);
                 _open_segment = new Segment(_path, last_log_index() + 1, _checksum_type);
-                if (_open_segment->create() == 0) {
+                if (create_segment_file(_open_segment.get()) == 0) {
                     // success
                     break;
                 }
