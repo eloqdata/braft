@@ -1,88 +1,75 @@
 name: ci
-on: [push, pull_request]
+
+on:
+  push:
+    branches: [master]
+  pull_request:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
-    name:  >-
-      CI
-      ${{ matrix.os }}
-      ${{ matrix.compiler }}
-      ${{ matrix.build_tool}}
-      unittest ${{ matrix.with_test }}
-    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        compiler: [clang, gcc]
-        os: [ubuntu-20.04]
-        build_tool: [cmake, bazel]
-        with_test: [true, false]
-        exclude:
-          # Not support test using bazel
-          - build_tool: bazel
-            with_test: true
-          - build_tool: cmake
-            with_test: false
         include:
-        - compiler: clang
-          CC: clang
-          CXX: clang++
-        - compiler: gcc
-          CC: gcc
-          CXX: g++
-
+          - name: gcc, io_uring, tests
+            cc: gcc
+            cxx: g++
+            io_uring: 'ON'
+            run_tests: true
+          # The tests crash with clang: brpc keeps the address of a
+          # thread-local variable while a bthread moves to another thread.
+          - name: clang, build only
+            cc: clang
+            cxx: clang++
+            io_uring: 'OFF'
+            run_tests: false
     env:
-      CMAKE_BUILD_DIR: ${{ github.workspace }}/bld
-      CC: ${{ matrix.CC }}
-      CXX: ${{ matrix.CXX }}
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
     steps:
-    - uses: actions/checkout@v2
-      with:
-        submodules: true
+      - uses: actions/checkout@v7
 
-    - name: Install dependencies on Linux
-      if: ${{ runner.os == 'Linux' }}
-      run: |
-        sudo apt-get update
-        sudo apt-get install -qq libgflags-dev \
-            libprotobuf-dev libprotoc-dev protobuf-compiler \
-            libleveldb-dev libgoogle-perftools-dev
-        sudo apt-get install libgtest-dev && cd /usr/src/gtest && sudo env "PATH=$PATH" cmake . && sudo make && sudo mv ./lib/libgtest* /usr/lib/
-    - name: Install bazel
-      if: ${{ matrix.build_tool == 'bazel' }}
-      run: |
-        sudo apt-get install python-dev
-        wget https://github.com/bazelbuild/bazel/releases/download/0.25.2/bazel-0.25.2-installer-linux-x86_64.sh
-        chmod a+x bazel-0.25.2-installer-linux-x86_64.sh
-        ./bazel-0.25.2-installer-linux-x86_64.sh --user
-        export PATH="$PATH:$HOME/bin"
-    - name: Install brpc
-      working-directory: ${{ github.workspace }}
-      if: ${{ matrix.build_tool == 'cmake' }}
-      run: |
-        mkdir -p thirdparty
-        git clone https://github.com/brpc/brpc.git thirdparty/brpc && cd thirdparty/brpc && mkdir -p bld && cd bld && cmake .. && make -j4 && sudo make install
-    - name: Build with cmake
-      if: ${{ matrix.build_tool == 'cmake' }}
-      run: |
-        cmake -S "${{ github.workspace }}" -B "${{ env.CMAKE_BUILD_DIR }}" -DBUILD_UNIT_TESTS=ON
-        cmake --build "${{ env.CMAKE_BUILD_DIR }}"
-    - name: Build with bazel
-      if: ${{ matrix.build_tool == 'bazel' }}
-      run: |
-        ~/.bazel/bin/bazel build -c opt --copt -DHAVE_ZLIB=1 //...
-    - name: Run Tests
-      if: ${{ matrix.with_test }}
-      id: test-braft
-      working-directory: ${{ github.workspace }}/bld/test
-      run: |
-        ulimit -c unlimited -S
-        sh ../../test/run_tests.sh
-    - name: Collect failure info
-      if: ${{ steps.test-braft.conclusion == 'failure'}}
-      run: |
-        COREFILE=$(find . -maxdepth 1 -name "core*" | head -n 1)
-        gdb -c "$COREFILE" example -ex "thread apply all bt" -ex "set pagination 0" -batch
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgflags-dev libprotobuf-dev libprotoc-dev \
+              protobuf-compiler libleveldb-dev libgoogle-perftools-dev \
+              libgtest-dev libssl-dev liburing-dev gdb
+
+      # braft calls bthread_fsync, which Apache brpc does not have.
+      - name: Check out brpc
+        uses: actions/checkout@v7
+        with:
+          repository: eloqdata/brpc
+          ref: master
+          path: brpc
+
+      - name: Build brpc
+        run: |
+          cmake -S brpc -B brpc/bld -DBUILD_BRPC_TOOLS=OFF \
+              -DBUILD_SHARED_LIBS=ON -DIO_URING_ENABLED=${{ matrix.io_uring }}
+          cmake --build brpc/bld -j "$(nproc)"
+
+      - name: Build braft
+        run: |
+          cmake -S . -B bld -DBUILD_UNIT_TESTS=ON \
+              -DCMAKE_PREFIX_PATH="$PWD/brpc/bld/output"
+          cmake --build bld -j "$(nproc)"
+
+      - name: Run tests
+        if: ${{ matrix.run_tests }}
+        working-directory: bld/test
+        run: |
+          sudo sysctl -w kernel.core_pattern=core.%p
+          ulimit -c unlimited
+          sh ../../test/run_tests.sh
